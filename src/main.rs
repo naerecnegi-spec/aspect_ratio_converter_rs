@@ -14,9 +14,13 @@ fn main() -> eframe::Result<()> {
 
     let options = eframe::NativeOptions {
         viewport: eframe::egui::ViewportBuilder::default()
-            .with_inner_size([1080.0, 640.0])
-            .with_min_inner_size([900.0, 540.0])
+            // 以前の保存先（ウィンドウタイトル名）には約1080pxの幅が残っている。
+            // app_id を変えないと、with_inner_size より保存サイズが優先される。
+            .with_app_id("aspect_ratio_converter_rs")
+            .with_inner_size(app::INITIAL_INNER_SIZE)
+            .with_min_inner_size(app::MIN_INNER_SIZE)
             .with_drag_and_drop(true),
+        centered: true,
         ..Default::default()
     };
 

@@ -60,6 +60,8 @@ pub struct AspectRatioApp {
 
     event_tx: Sender<WorkerEvent>,
     event_rx: Receiver<WorkerEvent>,
+    window_sized: bool,
+    window_size_attempts: u8,
 }
 
 impl AspectRatioApp {
@@ -92,6 +94,8 @@ impl AspectRatioApp {
             after_tex: None,
             event_tx,
             event_rx,
+            window_sized: false,
+            window_size_attempts: 0,
         };
 
         for p in initial_files {
@@ -324,8 +328,91 @@ impl AspectRatioApp {
     }
 }
 
+/// 主モニタ 1920x1080（作業領域の高さ 1032）に収まる、横並びプレビュー用の初期サイズ。
+pub const INITIAL_INNER_SIZE: [f32; 2] = [1680.0, 920.0];
+pub const MIN_INNER_SIZE: [f32; 2] = [1400.0, 800.0];
+const LOG_PANEL_H: f32 = 88.0;
+
+/// 左のファイル一覧に幅を残した、右プレビューペインの幅。
+fn preview_panel_width(screen_w: f32) -> f32 {
+    let wanted = screen_w - 380.0;
+    wanted
+        .clamp(520.0, 1240.0)
+        .min((screen_w - 260.0).max(1.0))
+}
+
+impl AspectRatioApp {
+    fn preview_before_caption(&self) -> Option<String> {
+        let item = self.selected_idx.and_then(|i| self.items.get(i))?;
+        let fname = item
+            .path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("");
+        let size_str = match (item.width, item.height) {
+            (Some(w), Some(h)) => format!("{w}x{h}"),
+            _ => "サイズ不明".to_string(),
+        };
+        Some(format!(
+            "{fname}\n{size_str}  {}",
+            ratio_text(item.width, item.height)
+        ))
+    }
+
+    fn preview_after_caption(&self) -> Option<String> {
+        let item = self.selected_idx.and_then(|i| self.items.get(i))?;
+        let (tw, th) = self.target_ratio();
+        if let (Some(w), Some(h)) = (item.width, item.height) {
+            let (new_w, new_h) = target_dimensions(w, h, tw, th, item.kind);
+            let out_name = output_path(&item.path, tw, th, item.kind)
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("")
+                .to_string();
+            Some(format!(
+                "変換後: {new_w}x{new_h}  約 {tw}:{th} ({:.3})\n出力名: {out_name}",
+                tw as f64 / th as f64
+            ))
+        } else if !item.loading {
+            Some("サイズ不明のため変換後サイズを表示できません".to_string())
+        } else {
+            None
+        }
+    }
+
+    fn ensure_initial_window(&mut self, ctx: &egui::Context) {
+        if self.window_sized {
+            return;
+        }
+        // screen_rect は最初のフレームで実ウィンドウより大きいことがある。
+        // 実際の inner_rect が目標に届くまで、起動時だけ送り直す。
+        let size = ctx.input(|i| i.viewport().inner_rect).map(|rect| rect.size());
+        let Some(size) = size else {
+            ctx.request_repaint();
+            return;
+        };
+        if size.x < 8.0 || size.y < 8.0 {
+            ctx.request_repaint();
+            return;
+        }
+        let target = egui::vec2(INITIAL_INNER_SIZE[0], INITIAL_INNER_SIZE[1]);
+        if size.x + 24.0 >= target.x && size.y + 24.0 >= target.y {
+            self.window_sized = true;
+            return;
+        }
+        self.window_size_attempts = self.window_size_attempts.saturating_add(1);
+        ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(target));
+        if self.window_size_attempts >= 12 {
+            self.window_sized = true;
+        } else {
+            ctx.request_repaint();
+        }
+    }
+}
+
 impl eframe::App for AspectRatioApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.ensure_initial_window(ctx);
         self.drain_events(ctx);
 
         // ドラッグ＆ドロップ受付
@@ -416,11 +503,10 @@ impl eframe::App for AspectRatioApp {
             ui.add_space(4.0);
         });
 
-        // 下部進捗・ログ
-        egui::TopBottomPanel::bottom("logs_panel")
-            .resizable(true)
-            .min_height(120.0)
-            .default_height(150.0)
+        // 待機バーは高さ固定。伸ばしてもプレビューは広がらない。
+        egui::TopBottomPanel::bottom("logs_panel_fixed")
+            .resizable(false)
+            .exact_height(LOG_PANEL_H)
             .show(ctx, |ui| {
                 ui.add_space(4.0);
                 let frac = if self.progress.1 > 0 {
@@ -437,6 +523,7 @@ impl eframe::App for AspectRatioApp {
                 ui.add_space(4.0);
 
                 egui::ScrollArea::vertical()
+                    .max_height(ui.available_height())
                     .stick_to_bottom(true)
                     .show(ui, |ui| {
                         for line in &self.logs {
@@ -447,75 +534,22 @@ impl eframe::App for AspectRatioApp {
 
         // 右ペイン: プレビュー
         self.ensure_preview_textures(ctx);
-        egui::SidePanel::right("preview_panel")
+        let screen_w = ctx.screen_rect().width();
+        let preview_w = preview_panel_width(screen_w);
+        egui::SidePanel::right("preview_panel_v4")
             .resizable(false)
-            .exact_width(410.0)
+            .exact_width(preview_w)
             .show(ctx, |ui| {
                 ui.add_space(4.0);
-                ui.heading("変換前");
-                if let Some(ref tex) = self.before_tex {
-                    let size = tex.size_vec2();
-                    ui.image((tex.id(), size));
-                } else {
-                    ui.label("ファイルを選んでください（D&D対応）");
-                }
-
-                if let Some(item) = self.selected_idx.and_then(|i| self.items.get(i)) {
-                    let fname = item
-                        .path
-                        .file_name()
-                        .and_then(|s| s.to_str())
-                        .unwrap_or("");
-                    let size_str = match (item.width, item.height) {
-                        (Some(w), Some(h)) => format!("{}x{}", w, h),
-                        _ => "サイズ不明".to_string(),
-                    };
-                    ui.label(
-                        RichText::new(format!(
-                            "{}\n{}  {}",
-                            fname,
-                            size_str,
-                            ratio_text(item.width, item.height)
-                        ))
-                        .color(Color32::GRAY),
-                    );
-                }
-
-                ui.add_space(10.0);
-                ui.heading("変換後イメージ（引き延ばし／圧縮）");
-                if let Some(ref tex) = self.after_tex {
-                    let size = tex.size_vec2();
-                    ui.image((tex.id(), size));
-                }
-
-                if let Some(item) = self.selected_idx.and_then(|i| self.items.get(i)) {
-                    let (tw, th) = self.target_ratio();
-                    if let (Some(w), Some(h)) = (item.width, item.height) {
-                        let (new_w, new_h) = target_dimensions(w, h, tw, th, item.kind);
-                        let out_name = output_path(&item.path, tw, th, item.kind)
-                            .file_name()
-                            .and_then(|s| s.to_str())
-                            .unwrap_or("")
-                            .to_string();
-                        ui.label(
-                            RichText::new(format!(
-                                "変換後: {}x{}  約 {}:{} ({:.3})\n出力名: {}",
-                                new_w,
-                                new_h,
-                                tw,
-                                th,
-                                tw as f64 / th as f64,
-                                out_name
-                            ))
-                            .color(Color32::GRAY),
-                        );
-                    } else if !item.loading {
-                        ui.label(
-                            RichText::new("サイズ不明のため変換後サイズを表示できません")
-                                .color(Color32::GRAY),
-                        );
-                    }
-                }
+                let before_caption = self.preview_before_caption();
+                let after_caption = self.preview_after_caption();
+                show_preview_column(
+                    ui,
+                    self.before_tex.as_ref(),
+                    self.after_tex.as_ref(),
+                    before_caption.as_deref(),
+                    after_caption.as_deref(),
+                );
             });
 
         // 中央（左）: ファイル一覧
@@ -622,6 +656,134 @@ impl eframe::App for AspectRatioApp {
     }
 }
 
+/// 縦横比を保ったまま bounds いっぱいに収める。はみ出しはしない。
+fn fit_preview_size(image: egui::Vec2, bounds: egui::Vec2) -> egui::Vec2 {
+    if image.x <= 0.0 || image.y <= 0.0 || bounds.x <= 0.0 || bounds.y <= 0.0 {
+        return egui::Vec2::ZERO;
+    }
+    let scale = (bounds.x / image.x).min(bounds.y / image.y);
+    image * scale
+}
+
+fn show_fitted_preview(
+    ui: &mut egui::Ui,
+    tex: &TextureHandle,
+    max_size: egui::Vec2,
+) -> Option<egui::Rect> {
+    let size = fit_preview_size(tex.size_vec2(), max_size);
+    if size.x >= 1.0 && size.y >= 1.0 {
+        Some(ui.image((tex.id(), size)).rect)
+    } else {
+        None
+    }
+}
+
+fn wrapped_text_height(ui: &egui::Ui, text: &str, heading: bool, width: f32) -> f32 {
+    let rich = if heading {
+        RichText::new(text).heading()
+    } else {
+        RichText::new(text)
+    };
+    let style = if heading {
+        egui::TextStyle::Heading
+    } else {
+        egui::TextStyle::Body
+    };
+    egui::WidgetText::from(rich)
+        .into_galley(ui, Some(egui::TextWrapMode::Wrap), width.max(1.0), style)
+        .size()
+        .y
+}
+
+/// 変換前と変換後を、パネルの見える範囲を半分にした矩形へそれぞれ収める。
+fn show_preview_column(
+    ui: &mut egui::Ui,
+    before: Option<&TextureHandle>,
+    after: Option<&TextureHandle>,
+    before_caption: Option<&str>,
+    after_caption: Option<&str>,
+) -> (Option<egui::Rect>, Option<egui::Rect>) {
+    let gap = 10.0;
+    let right_edge = ui.max_rect().right().min(ui.clip_rect().right());
+    let bottom_edge = ui.max_rect().bottom().min(ui.clip_rect().bottom());
+    let bounds = egui::Rect::from_min_max(ui.cursor().min, egui::pos2(right_edge, bottom_edge));
+    if bounds.width() < 2.0 || bounds.height() < 2.0 {
+        return (None, None);
+    }
+
+    let col_w = ((bounds.width() - gap) * 0.5).max(1.0);
+    let left = egui::Rect::from_min_size(bounds.min, egui::vec2(col_w, bounds.height()));
+    let right = egui::Rect::from_min_size(
+        egui::pos2(bounds.min.x + col_w + gap, bounds.min.y),
+        egui::vec2(bounds.right() - (bounds.min.x + col_w + gap), bounds.height()),
+    );
+
+    let before_rect = show_in_column(
+        ui,
+        left,
+        "変換前",
+        before,
+        before_caption,
+        Some("ファイルを選んでください（D&D対応）"),
+    );
+    let after_rect = show_in_column(ui, right, "変換後", after, after_caption, None);
+    ui.allocate_rect(bounds, egui::Sense::hover());
+    (before_rect, after_rect)
+}
+
+fn show_in_column(
+    ui: &mut egui::Ui,
+    rect: egui::Rect,
+    title: &str,
+    tex: Option<&TextureHandle>,
+    caption: Option<&str>,
+    empty_label: Option<&str>,
+) -> Option<egui::Rect> {
+    ui.allocate_new_ui(egui::UiBuilder::new().max_rect(rect), |ui| {
+        ui.set_clip_rect(rect);
+        show_preview_block(ui, title, tex, caption, empty_label, rect.width())
+    })
+    .inner
+}
+
+fn show_preview_block(
+    ui: &mut egui::Ui,
+    title: &str,
+    tex: Option<&TextureHandle>,
+    caption: Option<&str>,
+    empty_label: Option<&str>,
+    column_width: f32,
+) -> Option<egui::Rect> {
+    let gap = ui.spacing().item_spacing.y;
+    let bottom = ui.max_rect().bottom().min(ui.clip_rect().bottom());
+    let budget = (bottom - ui.cursor().min.y).max(0.0);
+    let text_width = column_width.min(ui.available_width()).max(1.0);
+    let heading_h = wrapped_text_height(ui, title, true, text_width);
+    let caption_h = caption
+        .map(|text| wrapped_text_height(ui, text, false, text_width))
+        .unwrap_or(0.0);
+    let gaps = if caption.is_some() { gap * 2.0 } else { gap };
+    let image_max_h = (budget - heading_h - caption_h - gaps - 4.0).max(0.0);
+    let max_size = egui::vec2(text_width, image_max_h);
+
+    ui.heading(title);
+    let image_rect = if let Some(tex) = tex {
+        show_fitted_preview(ui, tex, max_size)
+    } else {
+        if let Some(empty_label) = empty_label {
+            ui.label(empty_label);
+        }
+        None
+    };
+    if let Some(caption) = caption {
+        ui.add(
+            egui::Label::new(RichText::new(caption).color(Color32::GRAY))
+                .wrap_mode(egui::TextWrapMode::Wrap),
+        );
+    }
+    image_rect
+}
+
 fn rgb_to_texture(ctx: &egui::Context, name: &str, rgb: &RgbImage) -> TextureHandle {
     let size = [rgb.width() as usize, rgb.height() as usize];
     let color_img = ColorImage::from_rgb(size, rgb.as_raw());
@@ -654,5 +816,122 @@ fn setup_japanese_font(ctx: &egui::Context) {
             ctx.set_fonts(fonts);
             break;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::fit_preview_size;
+    use eframe::egui;
+
+    #[test]
+    fn preview_shrinks_to_bounds_without_cropping() {
+        let fitted = fit_preview_size(egui::vec2(380.0, 240.0), egui::vec2(300.0, 100.0));
+        assert!((fitted.y - 100.0).abs() < 0.01);
+        assert!(fitted.x <= 300.0);
+        assert!((fitted.x / fitted.y - 380.0 / 240.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn preview_scales_up_to_fill_bounds() {
+        let fitted = fit_preview_size(egui::vec2(100.0, 50.0), egui::vec2(400.0, 300.0));
+        assert!((fitted.x - 400.0).abs() < 0.01);
+        assert!((fitted.y - 200.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn preview_respects_width_bound() {
+        let fitted = fit_preview_size(egui::vec2(380.0, 100.0), egui::vec2(190.0, 240.0));
+        assert!((fitted.x - 190.0).abs() < 0.01);
+        assert!((fitted.y - 50.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn previews_stay_above_status_bar_at_initial_window() {
+        use eframe::egui::{Color32, ColorImage, Rect, TextureOptions, Vec2};
+
+        let ctx = egui::Context::default();
+        let before = ctx.load_texture(
+            "before",
+            ColorImage::new([380, 240], Color32::WHITE),
+            TextureOptions::LINEAR,
+        );
+        let after = ctx.load_texture(
+            "after",
+            ColorImage::new([380, 214], Color32::WHITE),
+            TextureOptions::LINEAR,
+        );
+        let mut input = egui::RawInput::default();
+        input.screen_rect = Some(Rect::from_min_size(
+            egui::Pos2::ZERO,
+            Vec2::new(super::INITIAL_INNER_SIZE[0], super::INITIAL_INNER_SIZE[1]),
+        ));
+
+        let mut status_top = 0.0;
+        let mut before_rect = None;
+        let mut after_rect = None;
+        let mut panel_rect = egui::Rect::NOTHING;
+        let _ = ctx.run(input, |ctx| {
+            egui::TopBottomPanel::top("toolbar")
+                .exact_height(48.0)
+                .show(ctx, |ui| {
+                    ui.label("toolbar");
+                });
+            // 以前の初期値 150px でも、変換後プレビューがバーに隠れないこと。
+            let bottom = egui::TopBottomPanel::bottom("logs_panel")
+                .exact_height(150.0)
+                .show(ctx, |ui| {
+                    ui.label("待機中");
+                });
+            status_top = bottom.response.rect.top();
+            egui::SidePanel::right("preview_panel_v4")
+                .exact_width(super::preview_panel_width(super::INITIAL_INNER_SIZE[0]))
+                .show(ctx, |ui| {
+                    ui.add_space(4.0);
+                    panel_rect = ui.clip_rect();
+                    let (before_image, after_image) = super::show_preview_column(
+                        ui,
+                        Some(&before),
+                        Some(&after),
+                        Some("clip.mp4\n1920x1080  約 16:9 (1.778)"),
+                        Some("変換後: 1920x1080  約 16:9 (1.778)\n出力名: clip_16_9.mp4"),
+                    );
+                    before_rect = before_image;
+                    after_rect = after_image;
+                });
+        });
+
+        let before_rect = before_rect.expect("before preview");
+        let after_rect = after_rect.expect("after preview");
+        assert!(
+            before_rect.bottom() <= status_top + 1.0,
+            "before bottom {} status {}",
+            before_rect.bottom(),
+            status_top
+        );
+        assert!(
+            after_rect.bottom() <= status_top + 1.0,
+            "after bottom {} status {}",
+            after_rect.bottom(),
+            status_top
+        );
+        assert!(before_rect.height() >= 180.0, "before h {}", before_rect.height());
+        assert!(after_rect.height() >= 180.0, "after h {}", after_rect.height());
+        assert!(before_rect.width() >= 280.0, "before w {}", before_rect.width());
+        assert!(after_rect.width() >= 280.0, "after w {}", after_rect.width());
+        assert!(
+            (before_rect.top() - after_rect.top()).abs() < 8.0,
+            "before y {} after y {}",
+            before_rect.top(),
+            after_rect.top()
+        );
+        assert!(after_rect.left() >= before_rect.right() - 1.0);
+        assert!(
+            after_rect.right() <= panel_rect.right() + 1.0,
+            "after right {} panel {}",
+            after_rect.right(),
+            panel_rect.right()
+        );
+        assert!(before_rect.left() >= panel_rect.left() - 1.0);
     }
 }
